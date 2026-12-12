@@ -50,13 +50,25 @@ function loadTexture(tex) {
   return t;
 }
 
+// アンチエイリアス時、面のふちで UV が面の外へはみ出して隣のテクセル（余白の黒）を拾い、
+// 継ぎ目に線が出るのを防ぐ。centroid を付けると UV が必ず面の内側で補間される
+function useCentroidUV(material) {
+  const patch = (shader, chunk) => shader.replace(`#include <${chunk}>`,
+    THREE.ShaderChunk[chunk].replace('varying vec2 vMapUv', 'centroid varying vec2 vMapUv'));
+  material.onBeforeCompile = (s) => {
+    s.vertexShader = patch(s.vertexShader, 'uv_pars_vertex');
+    s.fragmentShader = patch(s.fragmentShader, 'uv_pars_fragment');
+  };
+  return material;
+}
+
 /** bbmodel を読み込み、{ group, screenMesh } を返す */
 function buildModel(bb, screenMaterial) {
   const group = new THREE.Group();
   const textures = bb.textures;
   const screenTexIndex = textures.findIndex((t) => t.name === SCREEN_TEXTURE_NAME);
   const bodyMaterials = textures.map((t) =>
-    new THREE.MeshLambertMaterial({ map: loadTexture(t), flatShading: true }));
+    useCentroidUV(new THREE.MeshLambertMaterial({ map: loadTexture(t), flatShading: true })));
 
   let screenMesh = null;
 
