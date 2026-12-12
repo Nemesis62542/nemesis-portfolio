@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Retro TV Monitor – Screen Content Demo</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #11141a; color: #9aa3b2; font-family: system-ui, sans-serif; overflow: hidden; }
+  #c { display: block; width: 100%; height: 100%; cursor: grab; }
+  #c.hover { cursor: pointer; }
+  #hint { position: fixed; left: 16px; bottom: 14px; font-size: 13px; line-height: 1.6; pointer-events: none; }
+  kbd { background: #222833; border: 1px solid #333b48; border-radius: 4px; padding: 0 5px; font-size: 12px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">
+  ドラッグ: 回転 ／ 画面クリック: チャンネル切替 ／ <kbd>1</kbd>〜<kbd>4</kbd>: チャンネル直接選択
+</div>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.170.0/+esm';
+
+// ---------------------------------------------------------------------------
+// 1. Blockbench (.bbmodel, free/mesh format) → three.js
+// ---------------------------------------------------------------------------
+const MODEL_URL = './TVMonitor_Retro.bbmodel';
+const SCREEN_TEXTURE_NAME = 'Screen.png';   // この名前のテクスチャを使う面を「液晶」として扱う
+
+// Blockbench の MeshFace.getSortedVertices() と同じ並べ替え（四角形の頂点順を正規化）
+function sortQuad(ids, verts) {
+  if (ids.length < 4) return ids;
+  const v = (id) => new THREE.Vector3().fromArray(verts[id]);
+  const test = (b1, b2, top, check) => {
+    const n = new THREE.Vector3();
+    new THREE.Line3(v(b1), v(b2)).closestPointToPoint(v(top), false, n);
+    n.sub(v(top));
+    return new THREE.Plane().setFromNormalAndCoplanarPoint(n, v(b2)).distanceToPoint(v(check)) > 0;
+  };
+  if (test(ids[1], ids[2], ids[0], ids[3])) return [ids[2], ids[0], ids[1], ids[3]];
+  if (test(ids[0], ids[1], ids[2], ids[3])) return [ids[0], ids[2], ids[1], ids[3]];
+  return ids;
+}
+
+function loadTexture(tex) {
+  const t = new THREE.TextureLoader().load(tex.source);
+  t.magFilter = THREE.NearestFilter;
+  t.minFilter = THREE.NearestFilter;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+/** bbmodel を読み込み、{ group, screenMesh } を返す */
+function buildModel(bb, screenMaterial) {
+  const group = new THREE.Group();
+  const textures = bb.textures;
+  const screenTexIndex = textures.findIndex((t) => t.name === SCREEN_TEXTURE_NAME);
+  const bodyMaterials = textures.map((t) =>
+    new THREE.MeshLambertMaterial({ map: loadTexture(t), flatShading: true }));
+
+  let screenMesh = null;
+
+  for (const el of bb.elements) {
+    if (el.type !== 'mesh' || el.visibility === false) continue;
+    // テクスチャごとに頂点バッファを分ける
+    const buckets = new Map();
+    for (const face of Object.values(el.faces)) {
+      if (face.texture == null || face.vertices.length < 3) continue;
+      const tex = textures[face.texture];
+      const uvW = tex.uv_width ?? bb.resolution.width;
+      const uvH = tex.uv_height ?? bb.resolution.height;
+      const ids = sortQuad(face.vertices, el.vertices);
+      const tris = ids.length === 4 ? [[0, 1, 2], [0, 2, 3]] : [[0, 1, 2]];
+      if (!buckets.has(face.texture)) buckets.set(face.texture, { pos: [], uv: [] });
+      const b = buckets.get(face.texture);
+      for (const tri of tris) {
+        for (const k of tri) {
+          const id = ids[k];
+          const p = el.vertices[id];
+          b.pos.push(p[0] + el.origin[0], p[1] + el.origin[1], p[2] + el.origin[2]);
+          const uv = face.uv[id];
+          b.uv.push(uv[0] / uvW, 1 - uv[1] / uvH);
+        }
+      }
+    }
+    for (const [texIndex, b] of buckets) {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(b.pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(b.uv, 2));
+      geo.computeVertexNormals();
+      const isScreen = texIndex === screenTexIndex;
+      if (isScreen) normalizeUV(geo);   // 液晶の UV を 0..1 に広げてキャンバス全体を映す
+      const mesh = new THREE.Mesh(geo, isScreen ? screenMaterial : bodyMaterials[texIndex]);
+      mesh.name = el.name;
+      if (isScreen) screenMesh = mesh;
+      group.add(mesh);
+    }
+  }
+  return { group, screenMesh };
+}
+
+// 液晶面の UV は 16x16 テクスチャの 16x12 部分を使っているので、範囲を 0..1 に正規化する
+function normalizeUV(geo) {
+  const uv = geo.attributes.uv;
+  let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+  for (let i = 0; i < uv.count; i++) {
+    minU = Math.min(minU, uv.getX(i)); maxU = Math.max(maxU, uv.getX(i));
+    minV = Math.min(minV, uv.getY(i)); maxV = Math.max(maxV, uv.getY(i));
+  }
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, (uv.getX(i) - minU) / (maxU - minU), (uv.getY(i) - minV) / (maxV - minV));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 液晶に映すコンテンツ（Canvas 2D → CanvasTexture）
+//    ここを書き換えれば何でも映せる：動画なら VideoTexture、別の three シーンなら RenderTarget
+// ---------------------------------------------------------------------------
+const SW = 480, SH = 360;                 // 4:3（液晶面 16x12 と同じ比率）
+const screenCanvas = document.createElement('canvas');
+screenCanvas.width = SW; screenCanvas.height = SH;
+const g = screenCanvas.getContext('2d');
+const screenTexture = new THREE.CanvasTexture(screenCanvas);
+screenTexture.colorSpace = THREE.SRGBColorSpace;
+// 発光している液晶なのでライティングの影響を受けない Basic マテリアル
+const screenMaterial = new THREE.MeshBasicMaterial({ map: screenTexture });
+
+const channels = [
+  { name: 'BOOT',  draw: drawTerminal },
+  { name: 'BARS',  draw: drawColorBars },
+  { name: 'LOGO',  draw: drawBouncingLogo },
+  { name: 'NOISE', draw: drawNoise },
+];
+let channel = 0;
+let channelChangedAt = 0;
+let clickFx = null;   // 画面上のクリック位置（UV → キャンバス座標）
+
+const bootLines = [
+  'NEMESIS-OS v1.0',
+  '(C) 2026  ALL RIGHTS RESERVED',
+  '',
+  'MEMORY CHECK ......... 640K OK',
+  'LOADING PORTFOLIO .... OK',
+  '',
+  '> PROJECTS   [3]',
+  '> SKILLS     [UNITY / BLOCKBENCH / WEB]',
+  '> CONTACT',
+  '',
+  'PRESS SCREEN TO CHANGE CHANNEL_',
+];
+
+function drawTerminal(t) {
+  g.fillStyle = '#04140a'; g.fillRect(0, 0, SW, SH);
+  g.font = '18px "Courier New", monospace';
+  g.textBaseline = 'top';
+  const chars = Math.floor((t - channelChangedAt) * 40);
+  let left = chars;
+  bootLines.forEach((line, i) => {
+    if (left <= 0) return;
+    const shown = line.slice(0, left);
+    left -= line.length + 4;
+    g.fillStyle = '#5dff8c';
+    g.shadowColor = '#5dff8c'; g.shadowBlur = 8;
+    g.fillText(shown, 24, 22 + i * 28);
+  });
+  g.shadowBlur = 0;
+  if (Math.floor(t * 2) % 2 === 0) { g.fillStyle = '#5dff8c'; g.fillRect(24, 22 + bootLines.length * 28, 12, 18); }
+}
+
+function drawColorBars() {
+  const cols = ['#c0c0c0', '#c0c000', '#00c0c0', '#00c000', '#c000c0', '#c00000', '#0000c0'];
+  const w = SW / cols.length;
+  cols.forEach((c, i) => { g.fillStyle = c; g.fillRect(i * w, 0, w + 1, SH * 0.72); });
+  const low = ['#0000c0', '#131313', '#c000c0', '#131313', '#00c0c0', '#131313', '#c0c0c0'];
+  low.forEach((c, i) => { g.fillStyle = c; g.fillRect(i * w, SH * 0.72, w + 1, SH * 0.08); });
+  g.fillStyle = '#101010'; g.fillRect(0, SH * 0.8, SW, SH * 0.2);
+  g.fillStyle = '#fff'; g.fillRect(SW * 0.3, SH * 0.8, SW * 0.15, SH * 0.2);
+}
+
+function drawBouncingLogo(t) {
+  g.fillStyle = '#0a0f2a'; g.fillRect(0, 0, SW, SH);
+  const lw = 200, lh = 70;
+  const tri = (x, m) => { const p = x % (2 * m); return p < m ? p : 2 * m - p; };
+  const x = tri(t * 110, SW - lw), y = tri(t * 80, SH - lh);
+  const hue = Math.floor(t * 40) % 360;
+  g.fillStyle = `hsl(${hue} 90% 60%)`;
+  g.fillRect(x, y, lw, lh);
+  g.fillStyle = '#0a0f2a';
+  g.font = 'bold 30px "Courier New", monospace';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('NEMESIS', x + lw / 2, y + lh / 2);
+  g.textAlign = 'left';
+}
+
+function drawNoise() {
+  const img = g.createImageData(SW / 4, SH / 4);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = Math.random() * 255;
+    img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255;
+  }
+  const tmp = drawNoise.tmp ??= Object.assign(document.createElement('canvas'), { width: SW / 4, height: SH / 4 });
+  tmp.getContext('2d').putImageData(img, 0, 0);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(tmp, 0, 0, SW, SH);
+}
+
+function drawScreen(t) {
+  channels[channel].draw(t);
+
+  // チャンネル表示（OSD）
+  if (t - channelChangedAt < 2) {
+    g.font = 'bold 28px "Courier New", monospace';
+    g.textBaseline = 'top'; g.textAlign = 'right';
+    g.fillStyle = '#000'; g.fillText(`CH ${String(channel + 1).padStart(2, '0')}`, SW - 18, 20);
+    g.fillStyle = '#7dffb0'; g.fillText(`CH ${String(channel + 1).padStart(2, '0')}`, SW - 20, 18);
+    g.textAlign = 'left';
+  }
+  // クリック位置の波紋（UV でヒット位置が取れることのデモ）
+  if (clickFx && t - clickFx.t < 0.5) {
+    const r = Math.max(0, t - clickFx.t) * 160;
+    g.strokeStyle = `rgba(255,255,255,${1 - (t - clickFx.t) * 2})`;
+    g.lineWidth = 3; g.beginPath(); g.arc(clickFx.x, clickFx.y, r, 0, Math.PI * 2); g.stroke();
+  }
+  // CRT 風：走査線 + 周辺減光
+  g.fillStyle = 'rgba(0,0,0,0.18)';
+  for (let y = 0; y < SH; y += 3) g.fillRect(0, y, SW, 1);
+  const vg = g.createRadialGradient(SW / 2, SH / 2, SH * 0.35, SW / 2, SH / 2, SW * 0.7);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+  g.fillStyle = vg; g.fillRect(0, 0, SW, SH);
+
+  screenTexture.needsUpdate = true;
+}
+
+function setChannel(i, t) { channel = (i + channels.length) % channels.length; channelChangedAt = t; }
+
+// ---------------------------------------------------------------------------
+// 3. シーン
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#11141a');
+const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 100);
+camera.position.set(0, 0.5, -3.4);   // 画面は -Z 側を向いている
+camera.lookAt(0, 0, 0);
+
+scene.add(new THREE.HemisphereLight('#ffffff', '#30343c', 1.6));
+const key = new THREE.DirectionalLight('#ffffff', 1.6);
+key.position.set(-3, 4, -5);
+scene.add(key);
+
+const pivot = new THREE.Group();
+scene.add(pivot);
+
+const bb = await (await fetch(MODEL_URL)).json();
+const { group, screenMesh } = buildModel(bb, screenMaterial);
+group.scale.setScalar(1 / 16);                         // Blockbench 16px = 1 ブロック
+const box = new THREE.Box3().setFromObject(group);
+group.position.sub(box.getCenter(new THREE.Vector3())); // 中心を原点へ
+pivot.add(group);
+pivot.rotation.y = -0.45;
+
+// ---------------------------------------------------------------------------
+// 4. 操作：ドラッグで回転、液晶クリックでチャンネル切替
+// ---------------------------------------------------------------------------
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+let drag = null, rotY = pivot.rotation.y, rotX = 0;
+
+function hitScreen(e) {
+  ndc.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  return raycaster.intersectObject(screenMesh)[0];
+}
+canvas.addEventListener('pointerdown', (e) => {
+  drag = { x: e.clientX, y: e.clientY, rotY, rotX, moved: false };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 4) drag.moved = true;
+    rotY = drag.rotY + dx * 0.008;
+    rotX = THREE.MathUtils.clamp(drag.rotX + dy * 0.005, -0.6, 0.6);
+  } else {
+    canvas.classList.toggle('hover', !!hitScreen(e));
+  }
+});
+canvas.addEventListener('pointerup', (e) => {
+  if (drag && !drag.moved) {
+    const hit = hitScreen(e);
+    if (hit) {
+      const t = performance.now() / 1000;
+      clickFx = { x: hit.uv.x * SW, y: (1 - hit.uv.y) * SH, t };
+      setChannel(channel + 1, t);
+    }
+  }
+  drag = null;
+});
+addEventListener('keydown', (e) => {
+  const n = Number(e.key);
+  if (n >= 1 && n <= channels.length) setChannel(n - 1, performance.now() / 1000);
+});
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+renderer.setAnimationLoop((ms) => {
+  const t = ms / 1000;
+  drawScreen(t);
+  pivot.rotation.y += (rotY - pivot.rotation.y) * 0.15;
+  pivot.rotation.x += (rotX - pivot.rotation.x) * 0.15;
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
